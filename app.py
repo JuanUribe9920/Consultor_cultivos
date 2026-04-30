@@ -1,6 +1,10 @@
+import streamlit as st
 import pandas as pd
-import os
 import unicodedata
+import plotly.express as px
+
+# Configuración de la página
+st.set_page_config(page_title="Análisis Agrícola 2019-2024", layout="wide")
 
 def quitar_tildes(texto):
     """Función auxiliar para quitar tildes y facilitar la búsqueda"""
@@ -10,98 +14,113 @@ def quitar_tildes(texto):
     return ''.join(c for c in unicodedata.normalize('NFD', texto)
                   if unicodedata.category(c) != 'Mn').lower().strip()
 
-def main():
-    # Nombre exacto del archivo de Excel
-    nombre_archivo = "20250617_BaseAgricola20192024 (1).xlsx"
+@st.cache_data
+def cargar_datos(file):
+    """Carga y limpia la base de datos"""
+    df = pd.read_excel(file)
     
-    print(f"Cargando el archivo de Excel '{nombre_archivo}'... Por favor espera.")
-    try:
-        # Cargar el archivo Excel
-        # Nota: requiere tener instalada la librería 'openpyxl'
-        df = pd.read_excel(nombre_archivo)
-    except FileNotFoundError:
-        print(f"Error: No se encontró el archivo '{nombre_archivo}'.")
-        print("Asegúrate de que el script y el archivo Excel estén en la misma carpeta.")
-        return
-    except ImportError:
-        print("Error: Falta la librería 'openpyxl'.")
-        print("Instálala ejecutando: pip install openpyxl")
-        return
-    except Exception as e:
-        print(f"Ocurrió un error al leer el archivo: {e}")
-        return
-
-    print("\n¡Base de datos cargada con éxito!")
-    
-    # Limpiar columnas numéricas por si hay errores de formato (convertir a float)
+    # Limpiar columnas numéricas
     cols_numericas = ['Área sembrada (ha)', 'Área cosechada (ha)', 'Producción (t)']
-    
-    # Verificamos que las columnas existan antes de procesar
     for col in cols_numericas:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
-        else:
-            print(f"Advertencia: La columna '{col}' no se encuentra en el archivo.")
-
-    # Crear columnas auxiliares sin tildes para búsqueda flexible
+            
+    # Crear columnas auxiliares para búsqueda interna
     if 'Departamento' in df.columns and 'Cultivo' in df.columns:
         df['Busqueda_Depto'] = df['Departamento'].apply(quitar_tildes)
         df['Busqueda_Cultivo'] = df['Cultivo'].apply(quitar_tildes)
-    else:
-        print("Error: No se encontraron las columnas 'Departamento' o 'Cultivo'.")
-        return
+        
+    return df
 
-    while True:
-        print("\n" + "="*50)
-        # 1. Solicitar Departamento
-        depto_input = input("Ingresa el nombre del Departamento (ej. Antioquia) o 'salir' para terminar: ")
-        if depto_input.lower() == 'salir':
-            break
+def main():
+    st.title("📊 Sistema de Consulta Agrícola")
+    st.markdown("""
+    Esta aplicación permite analizar el comportamiento de diferentes cultivos por departamento 
+    basado en la base de datos agrícola 2019-2024.
+    """)
+
+    # --- CARGA DE ARCHIVO ---
+    st.sidebar.header("Configuración")
+    archivo_subido = st.sidebar.file_uploader("Carga tu archivo Excel", type=["xlsx"])
+    
+    # Intento de cargar archivo por defecto si no hay uno subido
+    nombre_archivo_defecto = "20250617_BaseAgricola20192024 (1).xlsx"
+    
+    df = None
+    if archivo_subido is not None:
+        df = cargar_datos(archivo_subido)
+    else:
+        try:
+            df = cargar_datos(nombre_archivo_defecto)
+            st.info(f"Usando archivo local: {nombre_archivo_defecto}")
+        except:
+            st.warning("⚠️ Por favor, sube el archivo Excel para comenzar.")
+            return
+
+    if df is not None:
+        # --- FILTROS ---
+        st.sidebar.subheader("Filtros de búsqueda")
+        
+        # Obtener listas únicas para los selectores
+        departamentos = sorted(df['Departamento'].unique())
+        depto_seleccionado = st.sidebar.selectbox("Selecciona el Departamento", departamentos)
+        
+        # Filtrar cultivos disponibles para ese departamento
+        cultivos_disponibles = sorted(df[df['Departamento'] == depto_seleccionado]['Cultivo'].unique())
+        cultivo_seleccionado = st.sidebar.selectbox("Selecciona el Cultivo", cultivos_disponibles)
+
+        # --- PROCESAMIENTO ---
+        df_filtrado = df[(df['Departamento'] == depto_seleccionado) & 
+                         (df['Cultivo'] == cultivo_seleccionado)]
+
+        if not df_filtrado.empty:
+            cols_numericas = ['Área sembrada (ha)', 'Área cosechada (ha)', 'Producción (t)']
+            resumen = df_filtrado.groupby('Año')[cols_numericas].sum().reset_index()
             
-        depto_busqueda = quitar_tildes(depto_input)
-        
-        # Verificar si el departamento existe
-        if depto_busqueda not in df['Busqueda_Depto'].values:
-            print("❌ Departamento no encontrado. Intenta de nuevo.")
-            continue
+            # Calcular rendimiento
+            resumen['Rendimiento (t/ha)'] = resumen.apply(
+                lambda row: round(row['Producción (t)'] / row['Área cosechada (ha)'], 2) 
+                if row['Área cosechada (ha)'] > 0 else 0, 
+                axis=1
+            )
+
+            # --- VISUALIZACIÓN ---
+            st.header(f"Resultados para {cultivo_seleccionado.upper()} en {depto_seleccionado.upper()}")
             
-        # 2. Solicitar Cultivo
-        cultivo_input = input("Ingresa el nombre del Cultivo (ej. Aguacate): ")
-        cultivo_busqueda = quitar_tildes(cultivo_input)
-        
-        # Filtrar la base de datos
-        filtro = (df['Busqueda_Depto'] == depto_busqueda) & (df['Busqueda_Cultivo'] == cultivo_busqueda)
-        df_filtrado = df[filtro]
-        
-        # Verificar si hay datos
-        if df_filtrado.empty:
-            print(f"\n❌ No se encontraron registros de '{cultivo_input}' en '{depto_input}'.")
-            continue
+            # Métricas principales (último año disponible)
+            ultimo_anio = resumen['Año'].max()
+            datos_recientes = resumen[resumen['Año'] == ultimo_anio].iloc[0]
             
-        # 3. Procesar y agrupar los datos por Año
-        resumen = df_filtrado.groupby('Año')[cols_numericas].sum().reset_index()
-        
-        # Calcular el rendimiento promedio real
-        resumen['Rendimiento (t/ha)'] = resumen.apply(
-            lambda row: round(row['Producción (t)'] / row['Área cosechada (ha)'], 2) 
-            if row['Área cosechada (ha)'] > 0 else 0, 
-            axis=1
-        )
-        
-        # Formatear números para visualización
-        resumen_formateado = resumen.copy()
-        for col in cols_numericas:
-            resumen_formateado[col] = resumen_formateado[col].apply(lambda x: f"{x:,.2f}")
+            col1, col2, col3, col4 = st.columns(4)
+            col1.metric("Producción Total (t)", f"{datos_recientes['Producción (t)']:,.2f}")
+            col2.metric("Área Cosechada (ha)", f"{datos_recientes['Área cosechada (ha)']:,.2f}")
+            col3.metric("Rendimiento (t/ha)", f"{datos_recientes['Rendimiento (t/ha)']:,.2f}")
+            col4.metric("Año referencia", int(ultimo_anio))
+
+            # Tabla de datos
+            with st.expander("Ver tabla de datos detallada"):
+                resumen_show = resumen.copy()
+                for col in cols_numericas + ['Rendimiento (t/ha)']:
+                    resumen_show[col] = resumen_show[col].apply(lambda x: f"{x:,.2f}")
+                st.dataframe(resumen_show, use_container_width=True)
+
+            # Gráficos
+            tab1, tab2 = st.tabs(["Tendencia de Producción", "Áreas Sembrada vs Cosechada"])
             
-        # 4. Mostrar resultados
-        nombre_depto_real = df_filtrado['Departamento'].iloc[0]
-        nombre_cultivo_real = df_filtrado['Cultivo'].iloc[0]
-        
-        print("\n" + "*"*60)
-        print(f"📊 RESULTADOS PARA: {nombre_cultivo_real.upper()} EN {nombre_depto_real.upper()}")
-        print("*"*60)
-        print(resumen_formateado.to_string(index=False))
-        print("*"*60)
+            with tab1:
+                fig_prod = px.line(resumen, x='Año', y='Producción (t)', 
+                                   title=f'Evolución de la Producción de {cultivo_seleccionado}',
+                                   markers=True, line_shape='linear')
+                st.plotly_chart(fig_prod, use_container_width=True)
+                
+            with tab2:
+                fig_areas = px.bar(resumen, x='Año', y=['Área sembrada (ha)', 'Área cosechada (ha)'],
+                                  barmode='group',
+                                  title='Comparativa de Áreas')
+                st.plotly_chart(fig_areas, use_container_width=True)
+
+        else:
+            st.error("No se encontraron registros para la combinación seleccionada.")
 
 if __name__ == "__main__":
     main()
